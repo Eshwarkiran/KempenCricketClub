@@ -1,0 +1,99 @@
+# Manual backup of the PRODUCTION database to a private Azure storage account.
+# Run it from GitHub: Actions -> backup-prod-db -> Run workflow.
+#
+# The backup holds members' personal data and this repository is public, so the
+# file must only ever go to private storage, never to a workflow artifact.
+name: backup-prod-db
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write     # required for OIDC login to Azure
+  contents: read
+
+concurrency: backup-prod-db
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 45
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      LOCATION: ${{ vars.AZURE_LOCATION }}
+      SQL_SERVER: ${{ vars.SQL_SERVER }}
+      SQL_DATABASE: ${{ vars.SQL_DATABASE }}
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install SqlPackage
+        run: |
+          dotnet tool install --global microsoft.sqlpackage
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Export the database (read-only)
+        env:
+          DB_USER: ${{ secrets.BACKUP_SQL_USER || vars.SQL_USER }}
+          DB_PASSWORD: ${{ secrets.BACKUP_SQL_PASSWORD || secrets.SQL_PASSWORD }}
+        run: |
+          FILE="kcc-prod-$(date -u +%Y%m%d-%H%M%S).bacpac"
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          # Retry: the database may be asleep and need up to a minute to wake.
+          for attempt in 1 2 3; do
+            rm -f "$FILE"
+            if sqlpackage /Action:Export "/TargetFile:$FILE" \
+                 "/SourceServerName:$SQL_SERVER" "/SourceDatabaseName:$SQL_DATABASE" \
+                 "/SourceUser:$DB_USER" "/SourcePassword:$DB_PASSWORD" \
+                 /SourceEncryptConnection:True /SourceTimeout:90; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed."
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          echo "::error::Export failed. See the message above (login rights or SQL firewall)."
+          exit 1
+
+      - name: Check the backup contains data
+        run: |
+          unzip -tq "$FILE"
+          TABLES=$(unzip -Z1 "$FILE" | sed -n 's|^Data/\([^/]*\)/.*|\1|p' | sort -u)
+          if [ -z "$TABLES" ]; then
+            echo "::error::The backup contains no table data."
+            exit 1
+          fi
+          echo "Tables with data:"
+          echo "$TABLES"
+
+      - name: Store it in private storage and verify the copy
+        run: |
+          ACCOUNT=$(az storage account list -g "$RG" \
+            --query "[?tags.purpose=='kcc-db-backup'].name | [0]" -o tsv)
+          if [ -z "$ACCOUNT" ]; then
+            ACCOUNT="kccbackup$(openssl rand -hex 5)"
+            az storage account create -n "$ACCOUNT" -g "$RG" -l "$LOCATION" \
+              --sku Standard_LRS --kind StorageV2 --https-only true \
+              --min-tls-version TLS1_2 --allow-blob-public-access false \
+              --tags purpose=kcc-db-backup -o none
+          fi
+          AZURE_STORAGE_KEY=$(az storage account keys list -n "$ACCOUNT" -g "$RG" --query "[0].value" -o tsv)
+          echo "::add-mask::$AZURE_STORAGE_KEY"
+          export AZURE_STORAGE_KEY AZURE_STORAGE_ACCOUNT="$ACCOUNT"
+          az storage container create -n db-backups --public-access off -o none
+          az storage blob upload -c db-backups -n "$FILE" -f "$FILE" --overwrite false --no-progress -o none
+          az storage blob download -c db-backups -n "$FILE" -f check.bacpac --no-progress -o none
+          cmp "$FILE" check.bacpac
+          {
+            echo "### Backup complete and verified"
+            echo "- File: \`$FILE\`"
+            echo "- Where: Azure portal, storage account \`$ACCOUNT\`, container \`db-backups\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove local copies
+        if: always()
+        run: rm -f ./*.bacpac

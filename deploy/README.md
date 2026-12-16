@@ -207,3 +207,18 @@ and use `SMTP_USER` / `SMTP_PASSWORD`.
 - Point your DNS at the Container App FQDN (or add a custom domain + managed
   certificate on the prod app) and set the real Turnstile keys locked to that
   domain.
+
+---
+
+## Database backup (before a tier change or migration)
+
+GitHub → Actions → **backup-prod-db** → *Run workflow*. It exports the production
+database to a `.bacpac` file in a private Azure storage account (tagged
+`purpose=kcc-db-backup`, created on the first run in `AZURE_RESOURCE_GROUP`),
+downloads it again and checks that it is intact. It never changes the database.
+
+- Uses the `prod` environment's existing settings. If `SQL_USER` is not allowed to
+  export, add the secrets `BACKUP_SQL_USER` / `BACKUP_SQL_PASSWORD` (server admin).
+- The file holds members' personal data. Never attach it to a run as an artifact:
+  this repository is public. Delete old backups when they are no longer needed.
+- To restore: Azure portal → SQL server → *Import database* → choose the file.
