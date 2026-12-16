@@ -179,11 +179,22 @@
   /* Bump when this file changes in a way that matters. Lets you confirm which
      version a browser is actually running (window.KCC.version in the console) —
      a cached copy is otherwise indistinguishable from a code bug. */
-  window.KCC.version = "2026-08-24";
+  window.KCC.version = "2026-12-15";
 
   loadTurnstile();
 
+  /* Wake the (auto-pausing) database as soon as a visitor starts filling in a
+     form, so it is usually ready by the time they press submit. Once per page;
+     failures are ignored because the submit itself also waits for the database. */
+  var _warmed = false;
+  function warmDatabase() {
+    if (_warmed) return;
+    _warmed = true;
+    fetch("/api/health", { cache: "no-store" }).catch(function () {});
+  }
+
   document.querySelectorAll("form[data-endpoint]").forEach(function (form) {
+    form.addEventListener("focusin", warmDatabase);
     form.addEventListener("submit", function (e) {
       e.preventDefault();
       if (!form.checkValidity()) { form.reportValidity(); return; }

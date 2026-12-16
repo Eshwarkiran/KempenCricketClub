@@ -15,36 +15,70 @@ const config = {
     // false in production where the Azure cert chain validates normally.
     trustServerCertificate: process.env.SQL_TRUST_CERT === "true"
   },
-  pool: { max: 5, min: 0, idleTimeoutMillis: 30000 },
+  // acquireTimeoutMillis must exceed connectionTimeout: the pool's default is
+  // 30s, which would otherwise cut off a connection still waiting for a resume.
+  pool: { max: 5, min: 0, idleTimeoutMillis: 30000, acquireTimeoutMillis: 60000 },
   // Generous first-connect window: a serverless Azure SQL DB that has
   // auto-paused can take 30-60s to resume on the first connection.
   connectionTimeout: 45000,
   requestTimeout: 30000
 };
 
-/** Connect with a couple of retries so a cold DB resume doesn't fail outright. */
-async function connectWithRetry(attempts = 3, delayMs = 3000) {
-  let lastErr;
-  for (let i = 1; i <= attempts; i++) {
+// Keep retrying a sleeping database for this long. One last attempt may start
+// just before the deadline and run for connectionTimeout, so the worst case
+// (~145s) stays below nginx's 180s proxy_read_timeout.
+const WAKE_BUDGET_MS = 100000;
+const RETRY_DELAY_MS = 3000;
+// Re-check the database when it hasn't been used for this long. Well below the
+// auto-pause delay (15 min on the free tier, 60 min by default on paid
+// serverless), and cheap (SELECT 1) when the database is already awake.
+const IDLE_CHECK_MS = 5 * 60 * 1000;
+
+let lastAwake = 0;  // epoch ms of the last successful check
+let wakePromise;    // shared by concurrent requests while the DB resumes
+
+/** Retry until it succeeds or the budget runs out. A bad login fails at once. */
+async function retryUntilAwake(fn) {
+  const deadline = Date.now() + WAKE_BUDGET_MS;
+  for (;;) {
     try {
-      return await sql.connect(config);
+      return await fn();
     } catch (err) {
-      lastErr = err;
-      if (i < attempts) {
-        await new Promise((r) => setTimeout(r, delayMs));
-      }
+      const badLogin = err && (err.number === 18456 ||
+        (err.originalError && err.originalError.number === 18456));
+      if (badLogin || Date.now() + RETRY_DELAY_MS >= deadline) throw err;
+      await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
     }
   }
-  throw lastErr;
 }
 
-/** Lazily create (and reuse) one connection pool per function host. */
-function getPool() {
-  if (!poolPromise) {
-    poolPromise = connectWithRetry().catch((err) => {
-      poolPromise = undefined; // allow retry on next invocation
-      throw err;
-    });
+async function connectAndWake() {
+  await retryUntilAwake(async () => {
+    if (!poolPromise) {
+      poolPromise = sql.connect(config).catch((err) => {
+        poolPromise = undefined; // allow a fresh connect on the next attempt
+        throw err;
+      });
+    }
+    const pool = await poolPromise;
+    await pool.request().query("SELECT 1 AS ok");
+  });
+  lastAwake = Date.now();
+}
+
+/**
+ * One shared connection pool per function host, returned only once the database
+ * is known to be awake. The pool outlives an auto-pause (the container is always
+ * on), so connecting with retries once at startup is not enough. Only the
+ * harmless SELECT 1 is retried, never the caller's INSERT, so a form can't be
+ * saved twice.
+ */
+async function getPool() {
+  if (!poolPromise || Date.now() - lastAwake > IDLE_CHECK_MS) {
+    if (!wakePromise) {
+      wakePromise = connectAndWake().finally(() => { wakePromise = undefined; });
+    }
+    await wakePromise;
   }
   return poolPromise;
 }
